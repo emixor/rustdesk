@@ -71,6 +71,20 @@ use std::{
     },
 };
 
+// Every unkeyed peer is plaintext, a Direct-IP address included, so the confirmation
+// gate does not exempt any address shape.
+fn insecure_confirmation_required(is_secured: bool) -> bool {
+    !is_secured
+}
+
+fn dialog_outcome(data: &Data) -> Option<bool> {
+    match data {
+        Data::ContinueInsecureConnection => Some(true),
+        Data::RejectInsecureConnection | Data::Close => Some(false),
+        _ => None,
+    }
+}
+
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
     audio_sender: MediaSender,
@@ -161,6 +175,46 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    /// `client::confirm_insecure_connection`, plus the liveness the pre-login wait owes
+    /// the peer: the server drops a connection that receives nothing for 30 s, and the
+    /// consent dialog can be open longer than that, so its pre-login TestDelay probe is
+    /// answered while the user reads the warning. Beyond the server's 180 s login grace
+    /// the connection drops anyway and the user takes the reconnect path.
+    async fn confirm_insecure_connection(&mut self, peer: &mut Stream) -> bool {
+        self.handler.msgbox(
+            "insecure-connection-nocancel-hasclose",
+            "Insecure Connection",
+            "conn-e2ee-unavailable-tip",
+            "",
+        );
+        loop {
+            tokio::select! {
+                data = self.receiver.recv() => {
+                    match data {
+                        Some(d) => {
+                            if let Some(confirmed) = dialog_outcome(&d) {
+                                return confirmed;
+                            }
+                        }
+                        None => return false,
+                    }
+                }
+                res = peer.next() => {
+                    match res {
+                        Some(Ok(bytes)) => {
+                            if let Some(message::Union::TestDelay(t)) =
+                                Message::parse_from_bytes(&bytes).ok().and_then(|m| m.union)
+                            {
+                                client::handle_test_delay(t, peer).await;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+    }
+
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
         #[cfg(target_os = "windows")]
         let _file_clip_context_holder = {
@@ -237,8 +291,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 };
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
-                if !is_secured
-                    && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
+                if insecure_confirmation_required(is_secured)
+                    && !self.confirm_insecure_connection(&mut peer).await
                 {
                     self.send_close_reason(&mut peer, "").await;
                     if kcp.is_some() {
@@ -3342,5 +3396,30 @@ mod kept_cursor_tests {
         let mut bomb = compressed(4, 4);
         bomb.colors = hbb_common::compress::compress(&vec![0u8; 1 << 20]).into();
         assert!(kept_cursor_rgba(bomb).is_err(), "more pixels than its size");
+    }
+}
+
+#[cfg(test)]
+mod insecure_confirmation_tests {
+    use super::*;
+
+    #[test]
+    fn unencrypted_peers_confirm_direct_ip_included() {
+        // The removed is_direct_ip_access exemption let these sessions through with
+        // no dialog at all, which was the reported gap.
+        assert!(insecure_confirmation_required(false));
+    }
+
+    #[test]
+    fn secured_peers_skip_the_confirmation() {
+        assert!(!insecure_confirmation_required(true));
+    }
+
+    #[test]
+    fn dialog_answers_decide_the_outcome() {
+        assert_eq!(dialog_outcome(&Data::ContinueInsecureConnection), Some(true));
+        assert_eq!(dialog_outcome(&Data::RejectInsecureConnection), Some(false));
+        assert_eq!(dialog_outcome(&Data::Close), Some(false));
+        assert_eq!(dialog_outcome(&Data::NewRDP), None);
     }
 }
